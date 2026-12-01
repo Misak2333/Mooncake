@@ -3069,6 +3069,7 @@ TEST(ParseConfig, LoadsProfilesAndSkipsInvalidEntries) {
                              "python_hash_seed": "0",
                              "index_projection": "low64_be"}},
             "inst-moon": {"endpoint": "tcp://127.0.0.1:6557",
+                           "engine_http_base_url": "http://127.0.0.1:8000",
                            "type": "Mooncake", "modelname": "m1",
                            "block_size": 16, "dp_rank": 0,
                            "hash_profile": {
@@ -3105,12 +3106,14 @@ TEST(ParseConfig, LoadsProfilesAndSkipsInvalidEntries) {
                   return left.service.instance_id < right.service.instance_id;
               });
     EXPECT_EQ(services[0].service.instance_id, "inst-moon");
+    EXPECT_FALSE(services[0].engine_http_base_url.has_value());
     const auto& engine = services[1];
     EXPECT_EQ(engine.service.instance_id, "inst-vllm");
     EXPECT_EQ(engine.service.tenant_id, "default");
     EXPECT_EQ(engine.service.dp_rank, 2);
     EXPECT_EQ(engine.service.cache_group, std::optional<int64_t>(0));
     EXPECT_EQ(engine.service.hash_profile, TestProfile());
+    EXPECT_FALSE(engine.engine_http_base_url.has_value());
     std::remove(path.c_str());
 }
 
@@ -3231,6 +3234,7 @@ TEST(ParseConfig, ExplicitInstanceIdSupportsMultipleStaticRanks) {
           "kvevent_instance": {
             "stream-rank-0": {
               "endpoint": "tcp://127.0.0.1:5557", "type": "vLLM",
+              "engine_http_base_url": "http://127.0.0.1:8000",
               "modelname": "m1", "instance_id": "engine-a",
               "block_size": 16, "dp_rank": 0,
               "hash_profile": {
@@ -3239,6 +3243,7 @@ TEST(ParseConfig, ExplicitInstanceIdSupportsMultipleStaticRanks) {
                 "index_projection": "low64_be"}},
             "stream-rank-1": {
               "endpoint": "tcp://127.0.0.1:5558", "type": "vLLM",
+              "engine_http_base_url": 8000,
               "modelname": "m1", "instance_id": "engine-a",
               "block_size": 16, "dp_rank": 1,
               "hash_profile": {
@@ -3264,6 +3269,9 @@ TEST(ParseConfig, ExplicitInstanceIdSupportsMultipleStaticRanks) {
         EXPECT_EQ(service.dp_rank, rank);
         EXPECT_EQ(service.tenant_id, "default");
     }
+    EXPECT_EQ(services[0].engine_http_base_url, "http://127.0.0.1:8000");
+    // A wrong-typed address is configured but invalid, not an old config.
+    EXPECT_EQ(services[1].engine_http_base_url, std::optional<std::string>(""));
     std::remove(path.c_str());
 }
 
@@ -3297,6 +3305,27 @@ TEST(ParseConfig, SglangSeedMayBeOmittedWithoutWeakeningVllm) {
         EXPECT_EQ(entry.service.publisher_kind, PublisherKind::kSglang);
         EXPECT_EQ(entry.service.hash_profile.python_hash_seed, "0");
     }
+}
+
+TEST(ParseConfig, ExampleConfiguresEnginesAndMooncakeStore) {
+    ConfigEnvGuard guard;
+    guard.SetPath(CONDUCTOR_EXAMPLE_CONFIG_PATH);
+    int port = 0;
+    int rpc_port = 0;
+    const auto services =
+        mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
+    ASSERT_EQ(services.size(), 3u);
+    const auto& store = services[0];
+    const auto& sglang = services[1];
+    const auto& vllm = services[2];
+    EXPECT_EQ(store.service.publisher_kind, PublisherKind::kMooncake);
+    EXPECT_FALSE(store.engine_http_base_url);
+    EXPECT_EQ(ContextFor(store.service), ContextFor(vllm.service));
+    EXPECT_EQ(store.service.hash_profile, vllm.service.hash_profile);
+    EXPECT_EQ(sglang.service.publisher_kind, PublisherKind::kSglang);
+    EXPECT_EQ(sglang.engine_http_base_url, "http://127.0.0.1:30000");
+    EXPECT_EQ(vllm.service.publisher_kind, PublisherKind::kVllm);
+    EXPECT_EQ(vllm.engine_http_base_url, "http://127.0.0.1:8000");
 }
 
 TEST(ParseConfig, MissingPortFieldZeroesPort) {
