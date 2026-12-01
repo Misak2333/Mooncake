@@ -3102,14 +3102,15 @@ TEST(ParseConfig, LoadsProfilesAndSkipsInvalidEntries) {
     ASSERT_EQ(services.size(), 2u);
     std::sort(services.begin(), services.end(),
               [](const auto& left, const auto& right) {
-                  return left.instance_id < right.instance_id;
+                  return left.service.instance_id < right.service.instance_id;
               });
-    EXPECT_EQ(services[0].instance_id, "inst-moon");
-    EXPECT_EQ(services[1].instance_id, "inst-vllm");
-    EXPECT_EQ(services[1].tenant_id, "default");
-    EXPECT_EQ(services[1].dp_rank, 2);
-    EXPECT_EQ(services[1].cache_group, std::optional<int64_t>(0));
-    EXPECT_EQ(services[1].hash_profile, TestProfile());
+    EXPECT_EQ(services[0].service.instance_id, "inst-moon");
+    const auto& engine = services[1];
+    EXPECT_EQ(engine.service.instance_id, "inst-vllm");
+    EXPECT_EQ(engine.service.tenant_id, "default");
+    EXPECT_EQ(engine.service.dp_rank, 2);
+    EXPECT_EQ(engine.service.cache_group, std::optional<int64_t>(0));
+    EXPECT_EQ(engine.service.hash_profile, TestProfile());
     std::remove(path.c_str());
 }
 
@@ -3168,9 +3169,10 @@ TEST(ParseConfig, RejectsLegacyMissingMalformedAndUnknownProfiles) {
     const auto services =
         mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
     ASSERT_EQ(services.size(), 1u);
-    EXPECT_EQ(services[0].instance_id, "valid");
-    EXPECT_EQ(services[0].hash_profile, TestProfile("00"));
-    EXPECT_NE(services[0].hash_profile.root_digest, kRootDigest);
+    const auto& service = services.front().service;
+    EXPECT_EQ(service.instance_id, "valid");
+    EXPECT_EQ(service.hash_profile, TestProfile("00"));
+    EXPECT_NE(service.hash_profile.root_digest, kRootDigest);
     std::remove(path.c_str());
 }
 
@@ -3210,11 +3212,12 @@ TEST(ParseConfig, AcceptsPickleAlgorithmAndRejectsUnsupportedAlgorithms) {
     const auto services =
         mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
     ASSERT_EQ(services.size(), 1u);
-    EXPECT_EQ(services[0].instance_id, "pickle");
+    const auto& service = services.front().service;
+    EXPECT_EQ(service.instance_id, "pickle");
     // Static configuration and HTTP registration must resolve identical
     // profiles from identical fields.
-    EXPECT_EQ(services[0].hash_profile, TestProfile("0", "sha256"));
-    EXPECT_EQ(services[0].hash_profile.root_digest, kPickleRootDigest);
+    EXPECT_EQ(service.hash_profile, TestProfile("0", "sha256"));
+    EXPECT_EQ(service.hash_profile.root_digest, kPickleRootDigest);
     std::remove(path.c_str());
 }
 
@@ -3253,14 +3256,14 @@ TEST(ParseConfig, ExplicitInstanceIdSupportsMultipleStaticRanks) {
     ASSERT_EQ(services.size(), 2u);
     std::sort(services.begin(), services.end(),
               [](const auto& left, const auto& right) {
-                  return left.dp_rank < right.dp_rank;
+                  return left.service.dp_rank < right.service.dp_rank;
               });
-    EXPECT_EQ(services[0].instance_id, "engine-a");
-    EXPECT_EQ(services[1].instance_id, "engine-a");
-    EXPECT_EQ(services[0].dp_rank, 0);
-    EXPECT_EQ(services[1].dp_rank, 1);
-    EXPECT_EQ(services[0].tenant_id, "default");
-    EXPECT_EQ(services[1].tenant_id, "default");
+    for (int rank = 0; rank < 2; ++rank) {
+        const auto& service = services[rank].service;
+        EXPECT_EQ(service.instance_id, "engine-a");
+        EXPECT_EQ(service.dp_rank, rank);
+        EXPECT_EQ(service.tenant_id, "default");
+    }
     std::remove(path.c_str());
 }
 
@@ -3290,9 +3293,9 @@ TEST(ParseConfig, SglangSeedMayBeOmittedWithoutWeakeningVllm) {
         mooncake::conductor::kvevent::ParseConfig(&port, &rpc_port);
     std::remove(path.c_str());
     ASSERT_EQ(services.size(), 2u);
-    for (const auto& service : services) {
-        EXPECT_EQ(service.publisher_kind, PublisherKind::kSglang);
-        EXPECT_EQ(service.hash_profile.python_hash_seed, "0");
+    for (const auto& entry : services) {
+        EXPECT_EQ(entry.service.publisher_kind, PublisherKind::kSglang);
+        EXPECT_EQ(entry.service.hash_profile.python_hash_seed, "0");
     }
 }
 
