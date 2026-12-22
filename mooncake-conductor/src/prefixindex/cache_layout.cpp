@@ -2,6 +2,7 @@
 
 #include <array>
 #include <string_view>
+#include <vector>
 
 namespace mooncake::conductor::prefixindex {
 namespace {
@@ -9,13 +10,17 @@ namespace {
 // HF checkpoint basenames used by vLLM, vLLM-Ascend and SGLang. GLM-5.2/5.3
 // use DSA/MLA with ordinary logical-prefix semantics; only the Flash variant
 // mixes KDA with attention and pooled indexer state.
-constexpr std::array<ModelCacheSpec, 6> kModels{{
+constexpr std::array<ModelCacheSpec, 10> kModels{{
     {"DeepSeek-V4", false, true, true},
     {"DeepSeek-V4.1-Flash", false, true, true},
     {"GLM-5.2", false, false, false},
     {"GLM-5.3", false, false, false},
     {"GLM-5.3-Flash", true, false, true},
     {"Kimi-K3", true, false, false},
+    {"Kimi-K3.1", true, false, false},
+    {"Qwen3-Next", true, false, false},
+    {"Qwen3.5", true, false, false},
+    {"Qwen3.6", true, false, false},
 }};
 
 struct ModelAlias {
@@ -23,7 +28,7 @@ struct ModelAlias {
     size_t model;
 };
 
-constexpr std::array<ModelAlias, 8> kAliases{{
+constexpr std::array<ModelAlias, 13> kAliases{{
     {"deepseekv4", 0},
     {"deepseekv4flash", 0},
     {"deepseekv4pro", 0},
@@ -32,14 +37,24 @@ constexpr std::array<ModelAlias, 8> kAliases{{
     {"glm53", 3},
     {"glm53flash", 4},
     {"kimik3", 5},
+    {"kimik31", 6},
+    {"kimik31pro", 6},
+    {"qwen3next", 7},
+    {"qwen35", 8},
+    {"qwen36", 9},
 }};
 
-std::string NormalizeModelName(std::string_view name) {
+std::string_view ExtractBasename(std::string_view name) {
     while (!name.empty() && (name.back() == '/' || name.back() == '\\'))
         name.remove_suffix(1);
     if (const auto slash = name.find_last_of("/\\");
         slash != std::string_view::npos)
         name.remove_prefix(slash + 1);
+    return name;
+}
+
+std::string NormalizeModelName(std::string_view name) {
+    name = ExtractBasename(name);
     std::string result;
     for (char ch : name) {
         if (ch == '-' || ch == '_' || ch == '.' || ch == ' ') continue;
@@ -47,13 +62,112 @@ std::string NormalizeModelName(std::string_view name) {
     }
     // Known weight formats preserve the cache algorithm. Arbitrary suffix or
     // substring matching could incorrectly recognize a different model.
-    for (auto suffix : {"fp8", "bf16", "w4a8", "w8a8"}) {
+    for (auto suffix : {"fp8", "bf16", "w4a8", "w8a8", "nvfp4"}) {
         if (result.ends_with(suffix)) {
             result.resize(result.size() - std::string_view(suffix).size());
             break;
         }
     }
     return result;
+}
+
+bool IsParamCountToken(std::string_view token) {
+    if (token.size() < 2) return false;
+    const char unit = token.back();
+    if (unit != 'b' && unit != 'm') return false;
+    token.remove_suffix(1);
+    if (token.starts_with('a')) token.remove_prefix(1);
+    if (token.empty()) return false;
+    bool seen_dot = false;
+    bool seen_digit_after_dot = false;
+    bool seen_digit_before_dot = false;
+    for (char ch : token) {
+        if (ch >= '0' && ch <= '9') {
+            if (seen_dot) {
+                seen_digit_after_dot = true;
+            } else {
+                seen_digit_before_dot = true;
+            }
+        } else if (ch == '.' && !seen_dot && seen_digit_before_dot) {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+    }
+    return seen_digit_before_dot && (!seen_dot || seen_digit_after_dot);
+}
+
+bool IsKnownQwenVariantToken(std::string_view token) {
+    if (IsParamCountToken(token)) return true;
+    constexpr std::array<std::string_view, 25> kTags{{
+        "instruct", "thinking", "base",   "chat",  "coder", "vl",   "omni",
+        "plus",     "flash",    "pro",    "max",   "fp8",   "bf16", "fp16",
+        "w4a8",     "w8a8",     "w4a16",  "w8a16", "nvfp4", "fp4",  "int4",
+        "int8",     "awq",      "gptq",   "dynamic",
+    }};
+    for (auto tag : kTags) {
+        if (token == tag) return true;
+    }
+    return false;
+}
+
+const ModelCacheSpec* FindQwenHybridFamilySpec(std::string_view model_name) {
+    const std::string_view basename = ExtractBasename(model_name);
+    if (basename.empty()) return nullptr;
+    std::string lower;
+    lower.reserve(basename.size());
+    for (char ch : basename) {
+        lower.push_back(ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch);
+    }
+    std::vector<std::string_view> tokens;
+    size_t pos = 0;
+    while (pos < lower.size()) {
+        while (pos < lower.size() &&
+               (lower[pos] == '-' || lower[pos] == '_' || lower[pos] == ' ')) {
+            ++pos;
+        }
+        const size_t start = pos;
+        while (pos < lower.size() && lower[pos] != '-' && lower[pos] != '_' &&
+               lower[pos] != ' ') {
+            ++pos;
+        }
+        if (pos > start) {
+            tokens.push_back(std::string_view(lower).substr(start, pos - start));
+        }
+    }
+    if (tokens.empty()) return nullptr;
+
+    size_t model_index = kModels.size();
+    size_t variant_start = 0;
+    if (tokens[0] == "qwen3next") {
+        model_index = 7;
+        variant_start = 1;
+    } else if (tokens.size() >= 2 && tokens[0] == "qwen3" &&
+               tokens[1] == "next") {
+        model_index = 7;
+        variant_start = 2;
+    } else if (tokens[0] == "qwen3.5") {
+        model_index = 8;
+        variant_start = 1;
+    } else if (tokens.size() >= 2 && tokens[0] == "qwen3" &&
+               tokens[1] == "5") {
+        model_index = 8;
+        variant_start = 2;
+    } else if (tokens[0] == "qwen3.6") {
+        model_index = 9;
+        variant_start = 1;
+    } else if (tokens.size() >= 2 && tokens[0] == "qwen3" &&
+               tokens[1] == "6") {
+        model_index = 9;
+        variant_start = 2;
+    } else {
+        return nullptr;
+    }
+
+    for (size_t i = variant_start; i < tokens.size(); ++i) {
+        if (!IsKnownQwenVariantToken(tokens[i])) return nullptr;
+    }
+    return &kModels[model_index];
 }
 
 }  // namespace
@@ -63,7 +177,7 @@ const ModelCacheSpec* FindModelCacheSpec(std::string_view model_name) {
     for (const auto& alias : kAliases) {
         if (alias.name == name) return &kModels[alias.model];
     }
-    return nullptr;
+    return FindQwenHybridFamilySpec(model_name);
 }
 
 SourceLayout ResolveModelLayout(const common::ServiceConfig& service) {

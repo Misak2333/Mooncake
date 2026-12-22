@@ -31,7 +31,8 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
                                   std::string_view declaration,
                                   SourceLayout* result) {
     const auto* model = FindModelCacheSpec(service.model_name);
-    if (!result || !model || !model->checkpoints || model->sliding_window ||
+    if (!result || !model || !model->RequiresGroupedMatching() ||
+        (model->checkpoints && model->sliding_window) ||
         service.publisher_kind != common::PublisherKind::kVllm ||
         service.hash_profile.strategy != "vllm_v1")
         return "unsupported vLLM deployment/model";
@@ -70,9 +71,26 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
     layout->alignment_tokens = root["alignment_tokens"].asInt64();
     // GLM-Next's private Indexer K-pool tail is regenerated at pool-aligned
     // boundaries, not a persisted checkpoint. Never infer this for other rings.
-    if (model->token_compression && (root["transient_alignment_tokens"] != 4 ||
-                                     layout->alignment_tokens % 4 != 0))
-        return "GLM Flash requires verified pool-aligned tail recovery";
+    if (model->checkpoints && model->token_compression) {
+        if (root["transient_alignment_tokens"] != 4 ||
+            layout->alignment_tokens % 4 != 0)
+            return "GLM Flash requires verified pool-aligned tail recovery";
+    } else if (root.isMember("transient_alignment_tokens") &&
+               !root["transient_alignment_tokens"].isNull()) {
+        if (!positive(root["transient_alignment_tokens"]) ||
+            layout->alignment_tokens %
+                    root["transient_alignment_tokens"].asInt64() !=
+                0)
+            return "invalid transient_alignment_tokens alignment";
+    }
+    bool swa_bounded_replay = false;
+    if (root.isMember("swa_bounded_replay")) {
+        if (!root["swa_bounded_replay"].isBool())
+            return "swa_bounded_replay must be a boolean";
+        swa_bounded_replay = root["swa_bounded_replay"].asBool();
+        if (swa_bounded_replay && !model->sliding_window)
+            return "swa_bounded_replay requires a sliding-window model";
+    }
     SourceLayout binding;
     binding.source = LayoutSource::kVllmAnnouncement;
     binding.layout = layout;
@@ -84,7 +102,7 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
     } else if (layerwise) {
         return "layerwise deployment requires a physical model name";
     }
-    bool checkpoint = false, dense = false;
+    bool checkpoint = false, dense = false, window = false;
     std::set<std::pair<std::string, std::string>> namespaces;
     for (const auto& item : root["groups"]) {
         if (!item.isObject() || !item["group_idx"].isInt64() ||
@@ -102,15 +120,60 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
         group.event_kind = item["kind"].asString();
         group.block_tokens = item["block_tokens"].asInt64();
         group.alignment_tokens = group.block_tokens;
+        if (item.isMember("alignment_tokens")) {
+            if (!positive(item["alignment_tokens"]) ||
+                item["alignment_tokens"].asInt64() % group.block_tokens != 0)
+                return "invalid group alignment_tokens";
+            group.alignment_tokens = item["alignment_tokens"].asInt64();
+        }
         if (group.event_kind == "mamba") {
+            if (!model->checkpoints)
+                return "checkpoint group is not supported for this model";
             if (item["mamba_cache_mode"] != "align")
                 return "only aligned KDA checkpoints are supported";
             group.match = MatchPolicy::kCheckpoint;
             checkpoint = true;
         } else if (group.event_kind == "full_attention" ||
-                   group.event_kind == "mla_attention") {
+                   group.event_kind == "mla_attention" ||
+                   group.event_kind == "csa_attention" ||
+                   group.event_kind == "csa" ||
+                   group.event_kind == "compressed_mla") {
+            const bool csa_kind = group.event_kind == "csa_attention" ||
+                                  group.event_kind == "csa" ||
+                                  group.event_kind == "compressed_mla";
+            if (csa_kind && !model->token_compression)
+                return "CSA group requires a token-compressed model";
+            if (item.isMember("compression_ratio")) {
+                if (!model->token_compression ||
+                    !positive(item["compression_ratio"]))
+                    return "invalid compression_ratio";
+                const int64_t ratio = item["compression_ratio"].asInt64();
+                if (group.block_tokens % ratio != 0 ||
+                    layout->alignment_tokens % ratio != 0)
+                    return "compressed group geometry must align with "
+                           "compression_ratio";
+            }
             group.match = MatchPolicy::kDense;
             dense = true;
+        } else if (group.event_kind == "sliding_window" ||
+                   group.event_kind == "sliding_window_mla") {
+            if (!model->sliding_window)
+                return "sliding-window group is not supported for this model";
+            if (item.isMember("window_tokens")) {
+                if (!positive(item["window_tokens"]))
+                    return "window_tokens must be positive";
+                group.window_tokens = item["window_tokens"].asInt64();
+            }
+            if (item.isMember("trailing_blocks")) {
+                if (!positive(item["trailing_blocks"]))
+                    return "trailing_blocks must be positive";
+                group.trailing_blocks = item["trailing_blocks"].asInt64();
+            }
+            if (group.window_tokens <= 0 && group.trailing_blocks <= 0)
+                return "sliding-window group requires window_tokens or "
+                       "trailing_blocks";
+            group.match = MatchPolicy::kWindow;
+            window = true;
         } else {
             return "unsupported group recovery policy";
         }
@@ -159,8 +222,14 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
         }
         layout->groups.push_back(std::move(group));
     }
-    if (!checkpoint || !dense)
-        return "hybrid deployment must declare dense and checkpoint groups";
+    if (model->checkpoints) {
+        if (!checkpoint || !dense)
+            return "hybrid deployment must declare dense and checkpoint groups";
+    } else if (model->sliding_window) {
+        if (!dense || (!window && !swa_bounded_replay))
+            return "hybrid sliding-window deployment must declare dense "
+                   "and sliding-window groups";
+    }
     if (auto validation = ValidateCacheLayout(*layout); !validation.empty())
         return validation;
     *result = std::move(binding);
@@ -249,9 +318,10 @@ std::string ValidateVllmGroupedStoredAssertions(
             !group.event_kind.empty()                 ? kind == group.event_kind
             : group.match == MatchPolicy::kCheckpoint ? kind == "mamba"
             : group.match == MatchPolicy::kWindow
-                ? kind == "sliding_window"
+                ? (kind == "sliding_window" || kind == "sliding_window_mla")
                 : (kind == "full_attention" || kind == "mla_attention" ||
-                   kind == "sink_full_attention");
+                   kind == "sink_full_attention" || kind == "csa_attention" ||
+                   kind == "csa" || kind == "compressed_mla");
         if (!accepted) return "event kind conflicts with group match policy";
     }
     if (event.kv_cache_spec_sliding_window &&
