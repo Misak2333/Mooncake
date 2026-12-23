@@ -355,10 +355,8 @@ std::map<std::string, CacheHitResult> HybridIndex::Query(
                     group.trailing_blocks > 0
                         ? static_cast<size_t>(group.trailing_blocks)
                     : group.match == MatchPolicy::kWindow
-                        ? static_cast<size_t>(
-                              (group.window_tokens - 1) / group.block_tokens +
-                              ((group.window_tokens - 1) % group.block_tokens !=
-                               0))
+                        ? static_cast<size_t>(RequiredWindowTrailingBlocks(
+                              group.window_tokens, group.block_tokens))
                         : 0;
                 for (size_t i = 0; i < count; ++i) {
                     const int64_t boundary =

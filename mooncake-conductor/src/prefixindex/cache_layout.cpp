@@ -1,5 +1,6 @@
 #include "conductor/prefixindex/cache_layout.h"
 
+#include <algorithm>
 #include <array>
 #include <string_view>
 #include <vector>
@@ -81,8 +82,10 @@ bool IsParamCountToken(std::string_view token) {
     bool seen_dot = false;
     bool seen_digit_after_dot = false;
     bool seen_digit_before_dot = false;
+    bool seen_nonzero_digit = false;
     for (char ch : token) {
         if (ch >= '0' && ch <= '9') {
+            if (ch != '0') seen_nonzero_digit = true;
             if (seen_dot) {
                 seen_digit_after_dot = true;
             } else {
@@ -94,16 +97,17 @@ bool IsParamCountToken(std::string_view token) {
             return false;
         }
     }
-    return seen_digit_before_dot && (!seen_dot || seen_digit_after_dot);
+    return seen_nonzero_digit && seen_digit_before_dot &&
+           (!seen_dot || seen_digit_after_dot);
 }
 
 bool IsKnownQwenVariantToken(std::string_view token) {
     if (IsParamCountToken(token)) return true;
     constexpr std::array<std::string_view, 25> kTags{{
-        "instruct", "thinking", "base",   "chat",  "coder", "vl",   "omni",
-        "plus",     "flash",    "pro",    "max",   "fp8",   "bf16", "fp16",
-        "w4a8",     "w8a8",     "w4a16",  "w8a16", "nvfp4", "fp4",  "int4",
-        "int8",     "awq",      "gptq",   "dynamic",
+        "instruct", "thinking", "base",  "chat",    "coder", "vl",   "omni",
+        "plus",     "flash",    "pro",   "max",     "fp8",   "bf16", "fp16",
+        "w4a8",     "w8a8",     "w4a16", "w8a16",   "nvfp4", "fp4",  "int4",
+        "int8",     "awq",      "gptq",  "dynamic",
     }};
     for (auto tag : kTags) {
         if (token == tag) return true;
@@ -132,7 +136,8 @@ const ModelCacheSpec* FindQwenHybridFamilySpec(std::string_view model_name) {
             ++pos;
         }
         if (pos > start) {
-            tokens.push_back(std::string_view(lower).substr(start, pos - start));
+            tokens.push_back(
+                std::string_view(lower).substr(start, pos - start));
         }
     }
     if (tokens.empty()) return nullptr;
@@ -149,28 +154,43 @@ const ModelCacheSpec* FindQwenHybridFamilySpec(std::string_view model_name) {
     } else if (tokens[0] == "qwen3.5") {
         model_index = 8;
         variant_start = 1;
-    } else if (tokens.size() >= 2 && tokens[0] == "qwen3" &&
-               tokens[1] == "5") {
+    } else if (tokens.size() >= 2 && tokens[0] == "qwen3" && tokens[1] == "5") {
         model_index = 8;
         variant_start = 2;
     } else if (tokens[0] == "qwen3.6") {
         model_index = 9;
         variant_start = 1;
-    } else if (tokens.size() >= 2 && tokens[0] == "qwen3" &&
-               tokens[1] == "6") {
+    } else if (tokens.size() >= 2 && tokens[0] == "qwen3" && tokens[1] == "6") {
         model_index = 9;
         variant_start = 2;
     } else {
         return nullptr;
     }
 
+    if (variant_start == tokens.size()) return &kModels[model_index];
+    // Suffix-bearing Qwen names must include a parameter-count token. This
+    // keeps the family heuristic from classifying arbitrary fine-tune or
+    // deployment aliases as hybrid checkpoints while still accepting common
+    // family/weight variants such as `...-80B-A3B-Instruct` or `...-27B-FP8`.
+    bool has_param_count = false;
     for (size_t i = variant_start; i < tokens.size(); ++i) {
         if (!IsKnownQwenVariantToken(tokens[i])) return nullptr;
+        if (IsParamCountToken(tokens[i])) has_param_count = true;
     }
+    if (!has_param_count) return nullptr;
     return &kModels[model_index];
 }
 
 }  // namespace
+
+int64_t RequiredWindowTrailingBlocks(int64_t window_tokens,
+                                     int64_t block_tokens) {
+    if (window_tokens <= 0 || block_tokens <= 0) return 0;
+    const int64_t reachable = window_tokens - 1;
+    const int64_t blocks =
+        reachable / block_tokens + (reachable % block_tokens != 0);
+    return std::max<int64_t>(1, blocks);
+}
 
 const ModelCacheSpec* FindModelCacheSpec(std::string_view model_name) {
     const auto name = NormalizeModelName(model_name);
@@ -257,6 +277,13 @@ std::string ValidateCacheLayout(const CacheLayout& layout) {
             (group.match == MatchPolicy::kWindow) !=
                 (group.window_tokens > 0 || group.trailing_blocks > 0))
             return "window groups require window_tokens or trailing_blocks";
+        if (group.compression_ratio < 0 ||
+            (group.compression_ratio > 0 &&
+             (group.block_tokens % group.compression_ratio != 0 ||
+              group.alignment_tokens % group.compression_ratio != 0 ||
+              layout.alignment_tokens % group.compression_ratio != 0)))
+            return "compressed group geometry must align with "
+                   "compression_ratio";
         if (group.parts.empty()) return "group parts must not be empty";
         std::set<std::string> parts;
         for (const auto& part : group.parts) {

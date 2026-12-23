@@ -25,6 +25,22 @@ bool IsLayerwiseNamespace(std::string_view prefix, const std::string& group,
     });
 }
 
+bool IsCsaKind(std::string_view kind) {
+    return kind == "csa_attention" || kind == "csa" || kind == "compressed_mla";
+}
+
+bool IsWindowKind(std::string_view kind) {
+    return kind == "sliding_window" || kind == "sliding_window_mla";
+}
+
+bool KindMatchesDeclared(std::string_view declared, std::string_view actual) {
+    if (declared == actual) return true;
+    if (IsCsaKind(declared))
+        return actual == "mla_attention" || IsCsaKind(actual);
+    if (IsWindowKind(declared)) return IsWindowKind(actual);
+    return false;
+}
+
 }  // namespace
 
 std::string ResolveVllmDeployment(const common::ServiceConfig& service,
@@ -126,6 +142,11 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
                 return "invalid group alignment_tokens";
             group.alignment_tokens = item["alignment_tokens"].asInt64();
         }
+        if (item.isMember("compression_ratio")) {
+            if (!positive(item["compression_ratio"]))
+                return "invalid compression_ratio";
+            group.compression_ratio = item["compression_ratio"].asInt64();
+        }
         if (group.event_kind == "mamba") {
             if (!model->checkpoints)
                 return "checkpoint group is not supported for this model";
@@ -135,30 +156,30 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
             checkpoint = true;
         } else if (group.event_kind == "full_attention" ||
                    group.event_kind == "mla_attention" ||
-                   group.event_kind == "csa_attention" ||
-                   group.event_kind == "csa" ||
-                   group.event_kind == "compressed_mla") {
-            const bool csa_kind = group.event_kind == "csa_attention" ||
-                                  group.event_kind == "csa" ||
-                                  group.event_kind == "compressed_mla";
-            if (csa_kind && !model->token_compression)
-                return "CSA group requires a token-compressed model";
-            if (item.isMember("compression_ratio")) {
-                if (!model->token_compression ||
-                    !positive(item["compression_ratio"]))
-                    return "invalid compression_ratio";
-                const int64_t ratio = item["compression_ratio"].asInt64();
-                if (group.block_tokens % ratio != 0 ||
-                    layout->alignment_tokens % ratio != 0)
-                    return "compressed group geometry must align with "
-                           "compression_ratio";
-            }
+                   IsCsaKind(group.event_kind)) {
+            const bool csa_kind = IsCsaKind(group.event_kind);
+            if (csa_kind && (!model->token_compression ||
+                             !model->sliding_window || model->checkpoints))
+                return "CSA group requires a token-compressed "
+                       "sliding-window model";
+            if (csa_kind && group.compression_ratio <= 1)
+                return "CSA group requires compression_ratio greater than one";
+            if (group.compression_ratio > 1 && !model->token_compression)
+                return "compressed group requires a token-compressed model";
+            if (group.compression_ratio > 0 &&
+                (group.block_tokens % group.compression_ratio != 0 ||
+                 group.alignment_tokens % group.compression_ratio != 0 ||
+                 layout->alignment_tokens % group.compression_ratio != 0))
+                return "compressed group geometry must align with "
+                       "compression_ratio";
             group.match = MatchPolicy::kDense;
             dense = true;
-        } else if (group.event_kind == "sliding_window" ||
-                   group.event_kind == "sliding_window_mla") {
+        } else if (IsWindowKind(group.event_kind)) {
             if (!model->sliding_window)
                 return "sliding-window group is not supported for this model";
+            if (swa_bounded_replay)
+                return "swa_bounded_replay deployment must not declare a "
+                       "sliding-window group";
             if (item.isMember("window_tokens")) {
                 if (!positive(item["window_tokens"]))
                     return "window_tokens must be positive";
@@ -172,11 +193,20 @@ std::string ResolveVllmDeployment(const common::ServiceConfig& service,
             if (group.window_tokens <= 0 && group.trailing_blocks <= 0)
                 return "sliding-window group requires window_tokens or "
                        "trailing_blocks";
+            if (group.trailing_blocks > 0 &&
+                (group.window_tokens <= 0 ||
+                 group.trailing_blocks !=
+                     RequiredWindowTrailingBlocks(group.window_tokens,
+                                                  group.block_tokens)))
+                return "trailing_blocks must match the native vLLM sliding "
+                       "window";
             group.match = MatchPolicy::kWindow;
             window = true;
         } else {
             return "unsupported group recovery policy";
         }
+        if (group.match != MatchPolicy::kDense && group.compression_ratio > 1)
+            return "compression_ratio is only supported for dense groups";
         group.parts.clear();
         const auto& suffixes = item["key_suffixes"];
         if (layerwise ? (!suffixes.isArray() ||
@@ -287,16 +317,11 @@ std::string ValidateVllmGroupedStoredAssertions(
     const zmq::VllmStoredEvent& event, const common::ServiceConfig& service,
     const CacheLayout& layout, const CacheGroupLayout& group,
     StorageTier tier) {
-    if (group.trailing_blocks > 0) {
-        const int64_t expected =
-            group.window_tokens > 0
-                ? (group.window_tokens - 1) / group.block_tokens +
-                      ((group.window_tokens - 1) % group.block_tokens != 0)
-                : -1;
-        if (expected < 0 ||
-            group.trailing_blocks != std::max<int64_t>(1, expected))
-            return "retained-page policy is not a native vLLM sliding window";
-    }
+    if (group.trailing_blocks > 0 &&
+        (group.window_tokens <= 0 ||
+         group.trailing_blocks != RequiredWindowTrailingBlocks(
+                                      group.window_tokens, group.block_tokens)))
+        return "retained-page policy is not a native vLLM sliding window";
     if (event.block_size <= 0)
         return "placeholder event cannot prove cache residency";
     // Native vLLM also advertises fine-grained aliases for an existing dense
@@ -315,13 +340,13 @@ std::string ValidateVllmGroupedStoredAssertions(
     if (event.kv_cache_spec_kind) {
         const auto& kind = *event.kv_cache_spec_kind;
         const bool accepted =
-            !group.event_kind.empty()                 ? kind == group.event_kind
+            !group.event_kind.empty()
+                ? KindMatchesDeclared(group.event_kind, kind)
             : group.match == MatchPolicy::kCheckpoint ? kind == "mamba"
             : group.match == MatchPolicy::kWindow
-                ? (kind == "sliding_window" || kind == "sliding_window_mla")
+                ? IsWindowKind(kind)
                 : (kind == "full_attention" || kind == "mla_attention" ||
-                   kind == "sink_full_attention" || kind == "csa_attention" ||
-                   kind == "csa" || kind == "compressed_mla");
+                   kind == "sink_full_attention" || IsCsaKind(kind));
         if (!accepted) return "event kind conflicts with group match policy";
     }
     if (event.kv_cache_spec_sliding_window &&

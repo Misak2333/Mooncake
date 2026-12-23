@@ -370,11 +370,10 @@ TEST(CacheLayouts, UnknownAndDenseModelsKeepOrdinaryPrefixMatching) {
 TEST(CacheLayouts, KnownSpecialModelsDoNotGuessMissingDeploymentLayout) {
     for (auto publisher : {PublisherKind::kVllm, PublisherKind::kSglang,
                            PublisherKind::kMooncake}) {
-        for (const char* model : {"DeepSeek-V4-Flash", "DeepSeek-V4.1-Flash",
-                                  "GLM-5.3-Flash", "Kimi-K3", "Kimi-K3.1-Pro",
-                                  "Qwen/Qwen3-Next-80B-A3B-Instruct",
-                                  "Qwen/Qwen3.5-397B-A17B",
-                                  "Qwen/Qwen3.6-35B-A3B"}) {
+        for (const char* model :
+             {"DeepSeek-V4-Flash", "DeepSeek-V4.1-Flash", "GLM-5.3-Flash",
+              "Kimi-K3", "Kimi-K3.1-Pro", "Qwen/Qwen3-Next-80B-A3B-Instruct",
+              "Qwen/Qwen3.5-397B-A17B", "Qwen/Qwen3.6-35B-A3B"}) {
             SCOPED_TRACE(model);
             auto service = Service(publisher);
             service.model_name = model;
@@ -435,9 +434,11 @@ TEST(CacheLayouts, ResolvesOnlyKnownModelAliasesAndWeightFormats) {
         {"nvidia/Kimi-K3.1-Pro-NVFP4", "Kimi-K3.1"},
         {"/models/Kimi-K3.1-Pro-W8A8/", "Kimi-K3.1"},
         {"Qwen/Qwen3-Next", "Qwen3-Next"},
+        {"Qwen/Qwen3-Next-FP8", "Qwen3-Next"},
         {"Qwen/Qwen3-Next-80B-A3B-Instruct", "Qwen3-Next"},
         {"Qwen/Qwen3-Next-80B-A3B-Thinking-FP8", "Qwen3-Next"},
         {"Qwen/Qwen3.5", "Qwen3.5"},
+        {"Qwen/Qwen3.5-FP8", "Qwen3.5"},
         {"Qwen/Qwen3.5-0.8B-Base", "Qwen3.5"},
         {"Qwen/Qwen3.5-27B-W8A8", "Qwen3.5"},
         {"Qwen/Qwen3.5-35B-A3B", "Qwen3.5"},
@@ -459,7 +460,9 @@ TEST(CacheLayouts, ResolvesOnlyKnownModelAliasesAndWeightFormats) {
          {"", "my-GLM-5.3-Flash", "GLM-5.3-Flash-custom", "Kimi-K3.2",
           "DeepSeek-V4.1-Pro", "Qwen3", "Qwen3-32B", "Qwen3-235B-A22B",
           "Qwen3.50-7B", "my-Qwen3.5-27B", "Qwen3.5-27B-draft",
-          "Qwen3.5-custom", "deepseekv40", "GLM-5.3-Flash-draft"}) {
+          "Qwen3.5-custom", "Qwen3.5-Pro", "Qwen3.5-Instruct",
+          "Qwen3-Next-Instruct", "Qwen3.5-0B", "deepseekv40",
+          "GLM-5.3-Flash-draft"}) {
         SCOPED_TRACE(name);
         EXPECT_EQ(FindModelCacheSpec(name), nullptr);
     }
@@ -506,6 +509,11 @@ TEST(CacheLayouts, RejectsMalformedInternalGeometry) {
     layout = *Layout();
     layout.groups[1].match = MatchPolicy::kWindow;
     EXPECT_FALSE(ValidateCacheLayout(layout).empty());
+    layout = *Layout();
+    layout.groups[0].compression_ratio = 3;
+    EXPECT_FALSE(ValidateCacheLayout(layout).empty());
+    layout.groups[0].compression_ratio = 4;
+    EXPECT_EQ(ValidateCacheLayout(layout), "");
 }
 
 TEST(CacheLayouts, OrdinaryServiceDoesNotAllocateHybridState) {
@@ -1312,13 +1320,42 @@ TEST(SpecialKVDeployment, Kimi31AndQwenHybridModelsResolveCheckpointLayout) {
         EXPECT_EQ(binding.layout->groups[1].match, MatchPolicy::kCheckpoint);
 
         // Sliding-window and CSA groups remain rejected for checkpoint models.
-        auto invalid = DeepSeekCsaDeployment(/*layerwise=*/false, true, false,
-                                             "csa_attention", "sliding_window",
-                                             model);
-        EXPECT_FALSE(ResolveVllmDeployment(service, invalid.toStyledString(),
+        auto invalid =
+            DeepSeekCsaDeployment(/*layerwise=*/false, true, false,
+                                  "csa_attention", "sliding_window", model);
+        EXPECT_FALSE(
+            ResolveVllmDeployment(service, invalid.toStyledString(), &binding)
+                .empty());
+
+        // Uncompressed dense declarations may carry an explicit ratio of one.
+        auto ratio_one = declaration;
+        ratio_one["groups"][0]["compression_ratio"] = 1;
+        ASSERT_EQ(ResolveVllmDeployment(service, ratio_one.toStyledString(),
+                                        &binding),
+                  "");
+        auto compressed = declaration;
+        compressed["groups"][0]["compression_ratio"] = 4;
+        EXPECT_FALSE(ResolveVllmDeployment(service, compressed.toStyledString(),
                                            &binding)
                          .empty());
     }
+}
+
+TEST(SpecialKVDeployment, CsaKindsRequireNonCheckpointCompressedModel) {
+    auto service = Service(PublisherKind::kVllm);
+    service.model_name = "GLM-5.3-Flash";
+    SourceLayout binding;
+    auto declaration = AscendDeployment(/*layerwise=*/false);
+    declaration["groups"][0]["kind"] = "csa_attention";
+    declaration["groups"][0]["compression_ratio"] = 4;
+    EXPECT_FALSE(
+        ResolveVllmDeployment(service, declaration.toStyledString(), &binding)
+            .empty());
+    declaration["groups"][0]["kind"] = "mla_attention";
+    ASSERT_EQ(
+        ResolveVllmDeployment(service, declaration.toStyledString(), &binding),
+        "");
+    EXPECT_EQ(binding.layout->groups[0].compression_ratio, 4);
 }
 
 TEST_P(SpecialKVDeploymentFormats,
@@ -1336,6 +1373,7 @@ TEST_P(SpecialKVDeploymentFormats,
         ASSERT_EQ(binding.layout->groups.size(), 2u);
         EXPECT_EQ(binding.layout->groups[0].match, MatchPolicy::kDense);
         EXPECT_EQ(binding.layout->groups[0].block_tokens, 64);
+        EXPECT_EQ(binding.layout->groups[0].compression_ratio, 4);
         EXPECT_EQ(binding.layout->groups[1].match, MatchPolicy::kWindow);
         EXPECT_EQ(binding.layout->groups[1].block_tokens, 32);
         EXPECT_EQ(binding.layout->groups[1].window_tokens, 65);
@@ -1347,6 +1385,7 @@ TEST_P(SpecialKVDeploymentFormats,
         ASSERT_EQ(
             ResolveVllmDeployment(service, mla_csa.toStyledString(), &binding),
             "");
+        EXPECT_EQ(binding.layout->groups[0].compression_ratio, 4);
 
         // Explicit SWA bounded replay allows CSA-only persisted layout.
         const auto replay_only = DeepSeekCsaDeployment(
@@ -1356,21 +1395,40 @@ TEST_P(SpecialKVDeploymentFormats,
                   "");
         ASSERT_EQ(binding.layout->groups.size(), 1u);
         EXPECT_EQ(binding.layout->groups[0].match, MatchPolicy::kDense);
+        EXPECT_EQ(binding.layout->groups[0].compression_ratio, 4);
 
         // Omitting SWA without swa_bounded_replay must fail closed.
         const auto missing_swa = DeepSeekCsaDeployment(
             GetParam(), /*include_swa=*/false, /*swa_bounded_replay=*/false);
-        EXPECT_FALSE(ResolveVllmDeployment(service,
-                                           missing_swa.toStyledString(),
-                                           &binding)
+        EXPECT_FALSE(ResolveVllmDeployment(
+                         service, missing_swa.toStyledString(), &binding)
                          .empty());
+
+        // Bounded replay and a persisted sliding-window group conflict.
+        const auto replay_with_swa = DeepSeekCsaDeployment(
+            GetParam(), /*include_swa=*/true, /*swa_bounded_replay=*/true);
+        EXPECT_FALSE(ResolveVllmDeployment(
+                         service, replay_with_swa.toStyledString(), &binding)
+                         .empty());
+
+        // CSA requires an explicit compression ratio greater than one.
+        auto missing_ratio = valid;
+        missing_ratio["groups"][0].removeMember("compression_ratio");
+        EXPECT_FALSE(ResolveVllmDeployment(
+                         service, missing_ratio.toStyledString(), &binding)
+                         .empty());
+        auto ratio_one = valid;
+        ratio_one["groups"][0]["compression_ratio"] = 1;
+        EXPECT_FALSE(
+            ResolveVllmDeployment(service, ratio_one.toStyledString(), &binding)
+                .empty());
 
         // Misaligned compression_ratio is rejected.
         auto bad_ratio = valid;
         bad_ratio["groups"][0]["compression_ratio"] = 3;
-        EXPECT_FALSE(ResolveVllmDeployment(service, bad_ratio.toStyledString(),
-                                           &binding)
-                         .empty());
+        EXPECT_FALSE(
+            ResolveVllmDeployment(service, bad_ratio.toStyledString(), &binding)
+                .empty());
 
         // Sliding window without window_tokens or trailing_blocks is rejected.
         auto bad_window = valid;
@@ -1379,11 +1437,36 @@ TEST_P(SpecialKVDeploymentFormats,
                                            &binding)
                          .empty());
 
+        // Trailing page counts must match the native vLLM window formula.
+        auto trailing_only = valid;
+        trailing_only["groups"][1]["trailing_blocks"] = 2;
+        trailing_only["groups"][1].removeMember("window_tokens");
+        EXPECT_FALSE(ResolveVllmDeployment(
+                         service, trailing_only.toStyledString(), &binding)
+                         .empty());
+        auto bad_trailing = valid;
+        bad_trailing["groups"][1]["trailing_blocks"] = 3;
+        EXPECT_FALSE(ResolveVllmDeployment(
+                         service, bad_trailing.toStyledString(), &binding)
+                         .empty());
+        auto native_trailing = valid;
+        native_trailing["groups"][1]["trailing_blocks"] = 2;
+        ASSERT_EQ(ResolveVllmDeployment(
+                      service, native_trailing.toStyledString(), &binding),
+                  "");
+        EXPECT_EQ(binding.layout->groups[1].trailing_blocks, 2);
+
+        // Compression ratio is not accepted on non-dense groups.
+        auto swa_ratio = valid;
+        swa_ratio["groups"][1]["compression_ratio"] = 4;
+        EXPECT_FALSE(
+            ResolveVllmDeployment(service, swa_ratio.toStyledString(), &binding)
+                .empty());
+
         // Checkpoint group on a sliding-window DeepSeek model is rejected.
         auto wrong_checkpoint = AscendDeployment(GetParam(), model);
-        EXPECT_FALSE(ResolveVllmDeployment(service,
-                                           wrong_checkpoint.toStyledString(),
-                                           &binding)
+        EXPECT_FALSE(ResolveVllmDeployment(
+                         service, wrong_checkpoint.toStyledString(), &binding)
                          .empty());
     }
 }
@@ -1471,9 +1554,9 @@ TEST_P(SpecialKVDeploymentFormats,
     auto object_key = [&](int group, size_t index) {
         return declaration["groups"][group]["key_prefixes"][0].asString() +
                DigestToHex(hashes.at(index).digest) +
-               (GetParam() ? declaration["groups"][group]["key_suffixes"][0]
-                                 .asString()
-                           : "");
+               (GetParam()
+                    ? declaration["groups"][group]["key_suffixes"][0].asString()
+                    : "");
     };
     zmq::MooncakeStoredEvent stored;
     stored.fields.backend_id = "master";
@@ -1486,6 +1569,80 @@ TEST_P(SpecialKVDeploymentFormats,
     ASSERT_EQ(store->HandleBatch(store_batch, Metadata(store_service)), "");
     EXPECT_EQ(query_hit().device, 0);
     EXPECT_EQ(query_hit().cpu_share, 128);
+}
+
+TEST_P(SpecialKVDeploymentFormats,
+       DeepSeekBoundedReplayDenseOnlyLayoutMatches) {
+    auto service = Service(PublisherKind::kVllm);
+    service.model_name = "DeepSeek-V4.1-Flash";
+    SourceLayout binding;
+    const auto declaration = DeepSeekCsaDeployment(
+        GetParam(), /*include_swa=*/false, /*swa_bounded_replay=*/true);
+    ASSERT_EQ(
+        ResolveVllmDeployment(service, declaration.toStyledString(), &binding),
+        "");
+    ASSERT_EQ(binding.layout->groups.size(), 1u);
+    EXPECT_EQ(binding.layout->groups[0].compression_ratio, 4);
+
+    PrefixCacheTable table;
+    ASSERT_TRUE(table.Register(Registration(binding.layout)).error.empty());
+    GroupMutation dense{.context = Context(),
+                        .group = 0,
+                        .tier = StorageTier::kDevice,
+                        .owner = EngineOwner{"stream-p0-0", "p0", 0}};
+    const auto hashes = Hashes();
+    dense.prefixes = {hashes.at(3).projected, hashes.at(7).projected};
+    ASSERT_EQ(table.StoreGrouped(dense), "");
+    EXPECT_EQ(Query(table).device, 128);
+}
+
+TEST_P(SpecialKVDeploymentFormats, DeepSeekGroupedEventKindAliases) {
+    auto service = Service(PublisherKind::kVllm);
+    service.model_name = "DeepSeek-V4.1-Flash";
+    SourceLayout binding;
+    const auto declaration = DeepSeekCsaDeployment(GetParam());
+    ASSERT_EQ(
+        ResolveVllmDeployment(service, declaration.toStyledString(), &binding),
+        "");
+    ASSERT_EQ(binding.layout->groups.size(), 2u);
+
+    zmq::VllmStoredEvent csa;
+    csa.block_size = 64;
+    csa.medium = "GPU";
+    csa.group_idx = 0;
+    for (const char* kind :
+         {"csa_attention", "csa", "compressed_mla", "mla_attention"}) {
+        csa.kv_cache_spec_kind = kind;
+        EXPECT_EQ(ValidateVllmGroupedStoredAssertions(
+                      csa, service, *binding.layout, binding.layout->groups[0],
+                      StorageTier::kDevice),
+                  "")
+            << kind;
+    }
+    csa.kv_cache_spec_kind = "full_attention";
+    EXPECT_FALSE(ValidateVllmGroupedStoredAssertions(
+                     csa, service, *binding.layout, binding.layout->groups[0],
+                     StorageTier::kDevice)
+                     .empty());
+
+    zmq::VllmStoredEvent swa;
+    swa.block_size = 32;
+    swa.medium = "GPU";
+    swa.group_idx = 1;
+    swa.kv_cache_spec_sliding_window = 65;
+    for (const char* kind : {"sliding_window_mla", "sliding_window"}) {
+        swa.kv_cache_spec_kind = kind;
+        EXPECT_EQ(ValidateVllmGroupedStoredAssertions(
+                      swa, service, *binding.layout, binding.layout->groups[1],
+                      StorageTier::kDevice),
+                  "")
+            << kind;
+    }
+    swa.kv_cache_spec_kind = "mla_attention";
+    EXPECT_FALSE(ValidateVllmGroupedStoredAssertions(
+                     swa, service, *binding.layout, binding.layout->groups[1],
+                     StorageTier::kDevice)
+                     .empty());
 }
 
 INSTANTIATE_TEST_SUITE_P(StoreKeyFormats, SpecialKVDeploymentFormats,

@@ -24,8 +24,12 @@ struct CacheGroupLayout {
     int64_t block_tokens = 0;
     int64_t window_tokens = 0;
     // Exact retained Store-page tail from a verified L3 layout; zero uses
-    // the normal sliding-attention window formula.
+    // the native sliding-attention window formula. vLLM declarations validate
+    // a declared tail against window_tokens and block_tokens.
     int64_t trailing_blocks = 0;
+    // Tokens covered by one compressed KV state; zero when the group does not
+    // declare a compression ratio.
+    int64_t compression_ratio = 0;
     int64_t alignment_tokens = 0;
     bool required = true;
     std::vector<std::string> parts{"default"};
@@ -86,10 +90,15 @@ struct ModelCacheSpec {
     }
 };
 
-// Exact normalized model aliases only. Unknown/custom served names keep the
-// ordinary path; model names and ContextKeys are never rewritten.
+// Exact normalized model aliases plus the documented Qwen3-Next/3.5/3.6
+// family basename rule. Unknown/custom served names keep the ordinary path;
+// model names and ContextKeys are never rewritten.
 const ModelCacheSpec* FindModelCacheSpec(std::string_view model_name);
 SourceLayout ResolveModelLayout(const common::ServiceConfig& service);
+// Trailing blocks native vLLM retains for a sliding window of window_tokens
+// split into blocks of block_tokens.
+int64_t RequiredWindowTrailingBlocks(int64_t window_tokens,
+                                     int64_t block_tokens);
 std::string ValidateCacheLayout(const CacheLayout& layout);
 std::string ValidateLayoutProfile(const CacheLayout& layout,
                                   const common::ResolvedHashProfile& profile);
